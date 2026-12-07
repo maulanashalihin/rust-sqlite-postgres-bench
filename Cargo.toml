@@ -1,0 +1,16 @@
+[package]
+name = "best-raw-sqlite"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls"] }
+diesel = { version = "2.4", features = ["sqlite", "postgres", "returning_clauses_for_sqlite_3_35"] }
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+axum = "0.8"
+r2d2 = "0.8"
+r2d2_sqlite = "0.38"
+reqwest = "0.12"
+serde = { version = "1", features = ["derive"] }
