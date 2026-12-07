@@ -124,9 +124,13 @@ cargo run --release --bin axum_rw
 
 Artinya:
 - **Read: SQLite menang sekitar 2x.** Tanpa TCP, dan pembaca tidak diblokir penulis dalam mode WAL.
-- **Write: seri, Postgres sedikit lebih stabil.** Makin besar transaksi dan
-  makin ramai yang nulis, Postgres makin unggul karena SQLite hanya bisa
-  1 penulis dalam satu waktu.
+- **Write: di sini SQLite kalah.** Postgres ~25,6rb rps dan stabil,
+  SQLite pool cuma ~16-24rb rps dan goyang (42→64 ms). Penyebabnya satu:
+  SQLite hanya bisa 1 penulis dalam satu waktu, jadi pool isi 8 isinya
+  1 nulis + 7 antre berebut kunci.
+
+> Ini satu-satunya bagian di mana SQLite kalah telak.
+> Bagian 6 adalah jawabannya — dan hasilnya berbalik total.
 
 ---
 
@@ -151,6 +155,10 @@ cargo run --release --bin sqlite_tune
 Bonus: gabung 50 baris dalam 1 transaksi mempercepat **6,5x** (875 ms jadi
 135 ms) bahkan di setting default. Ini faktor terbesar, lebih besar dari
 semua PRAGMA digabung.
+
+Tapi ingat: PRAGMA secepat apa pun tidak bisa mengalahkan hukum serial —
+8 penulis tetap rebutan 1 kunci. Itu masalah arsitektur, bukan setting.
+Solusinya di Bagian 6.
 
 ---
 
@@ -190,18 +198,26 @@ latensi ambruk tiba-tiba.
 
 ---
 
-## 6. Write ramai: pool vs 1 writer vs Postgres
+## 6. Jawabannya: 1 writer — kekalahan write murni dibalik total
 
-Tujuan: buktikan penulis tunggal lebih cepat saat banyak yang nulis barengan.
+Tujuan: balas kekalahan di Bagian 4. Kalau SQLite cuma bisa 1 penulis,
+jangan lawan dengan 8 penulis — jadikan 1 antrean rapi.
 
-Kenapa? SQLite memang hanya bisa 1 penulis dalam satu waktu. Pool isi 8
-artinya 1 nulis + 7 antre berebut kunci. Satu writer artinya antrean rapi
-FIFO, tanpa rebutan.
+Ingat skor sebelumnya (Bagian 4): SQLite pool ~16-24rb rps **kalah** dari
+Postgres ~25,6rb rps. Sekarang dengan pola yang sama persis, bedanya cuma
+cara nulisnya:
 
 ```
-handler -> antrean (mpsc) -> 1 writer -> SQLite
-(handler tidak pegang DB langsung, tinggal tunggu balasan via oneshot)
+sebelum (kalah):  handler -> pool isi 8 -> rebutan 1 kunci -> retry busy_timeout
+sesudah (menang): handler -> antrean (mpsc) -> 1 writer -> SQLite
+                  (handler tidak pegang DB langsung, tunggu balasan via oneshot)
 ```
+
+Kenapa ini outstanding? Pool 8 koneksi tidak pernah bisa jalan paralel
+untuk tulis — SQLite memang serial by design. 1 writer menghilangkan
+rebutan kunci sepenuhnya: FIFO serial, tanpa retry, plus `prepared statement`
+dipakai ulang. Bukan bikin disk lebih cepat, tapi bikin SQLite mentok di
+batas fisik disk tanpa kebocoran antrean.
 
 Tes: 1.000 request, 100 barengan, 1 INSERT per request + ronde 5x INSERT per request.
 
@@ -215,16 +231,18 @@ cargo run --release --bin axum_write_cmp
 | SQLite pool=8 | ~14-21rb rps, max 43-68 ms | ~15-23rb rps, max 43-62 ms |
 | Postgres pool=8 | ~18-21rb rps, max 12-13 ms | ~9-11rb rps, max 11-13 ms |
 
-Artinya: 1 writer sekitar **2,5-3x pool**, dan 2,5-5x Postgres untuk tulis
-kecil di 1 mesin. Lonjakan `max` hilang (43-68 ms jadi 2-5 ms). Batasnya
-tetap kecepatan 1 disk (~50rb/detik). Lewat dari itu, atau multi-server,
+Artinya: comeback total. Dari **kalah** (16-24rb vs 25,6rb) jadi
+**menang telak sekitar 2,5-3x pool dan 2,5-5x Postgres** untuk tulis kecil
+di 1 mesin. Lonjakan `max` hilang (43-68 ms jadi 2-5 ms). Batasnya tetap
+kecepatan 1 disk (~50rb/detik). Lewat dari itu, atau multi-server,
 tetap Postgres.
 
 ---
 
-## 7. Beban campuran: baca + tulis barengan (pola hybrid)
+## 7. Bentuk final: hybrid untuk beban campuran (pola paling realistis)
 
-Tujuan: pola paling realistis untuk web — baca dan tulis jalan barengan.
+Tujuan: gabungkan semua kemenangan — read menang di Bagian 4, write menang
+di Bagian 6 — dalam 1 pola web nyata: baca dan tulis jalan barengan.
 
 Pola hybrid = **baca via pool=8, tulis via 1 writer**, dalam 1 file DB yang sama.
 Bisa jalan bareng karena mode WAL: pembaca tidak diblokir penulis.
