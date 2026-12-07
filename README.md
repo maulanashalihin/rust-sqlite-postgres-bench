@@ -18,6 +18,7 @@ Rust 1.100.1 release mode:
 | Schema-first, type-safe DSL | `diesel` (+ `diesel-async` di app async) |
 | Async, SQL mentah, multi-DB | `sqlx` |
 | Read-heavy via HTTP, single node | SQLite + WAL (~2x Postgres) |
+| Write konkuren 1 node (HTTP) | SQLite single-writer (~2,5-3x pool) |
 | Write konkuren berat / multi-instance | Postgres |
 | Setting SQLite tercepat | Lihat [Resep SQLite](#resep-sqlite-tercepat-anti-lockup) |
 
@@ -144,14 +145,49 @@ Aturan anti-lockup:
    8 koneksi macet total (tiap insert antre 5 detik busy_timeout).
 3. **`synchronous=OFF` tidak usah** — terukur tidak lebih cepat dari NORMAL
    di SSD modern, tapi data bisa hilang saat crash.
-4. **Write berat → satu writer** — satu task writer + `mpsc::channel`
-   mengalahkan pool, karena writer SQLite memang serial.
+4. **Write berat → satu writer (terukur)** — satu writer thread +
+   `mpsc::channel` + `oneshot` reply mengalahkan pool 8 **~2,5-3x**
+   (lihat §6-§7), karena writer SQLite memang serial. Read tetap via pool.
 5. Pool secukupnya (~CPU), semua akses via `spawn_blocking`, dan
    `PRAGMA wal_checkpoint(TRUNCATE)` berkala kalau file `-wal` membengkak.
 
 Temuan bonus: `rusqlite` diam-diam menyetel `busy_timeout=5000` bawaan
 (`inner_connection.rs:90`), jadi tanpa WAL kamu tidak akan melihat
 `database is locked` — kegagalannya muncul sebagai **latensi ambruk**.
+
+## 6. Write murni: pool vs single-writer vs Postgres (`src/bin/axum_write_cmp.rs`)
+
+1000 request, 100 konkuren, tiap request = 1 INSERT autocommit
+(pola HTTP terburuk) + ronde 5x INSERT dalam 1 tx:
+
+| | 1 INSERT/req | 5x INSERT/1 tx per req |
+|---|---|---|
+| sqlite single-writer (`mpsc` + 1 thread) | ~52-58rb rps, p50 1 ms, max 2-5 ms | ~34-55rb rps, p50 1 ms, max 2-15 ms |
+| sqlite pool=8 + WAL | ~14-21rb rps, p50 2-3 ms, max 43-68 ms | ~15-23rb rps, p50 2 ms, max 43-62 ms |
+| postgres pool=8 (lokal 19) | ~18-21rb rps, p50 4 ms, max 12-13 ms | ~9-11rb rps, p50 7-8 ms, max 11-13 ms |
+
+Pola single-writer: handler tidak menyentuh DB langsung — `send(cmd + oneshot)`
+ke 1 writer thread yang memegang satu-satunya `Connection` (FIFO serial,
+`prepared statement` dipakai ulang). Hilangkan 8 koneksi berebut 1 write lock
++ retry `busy_timeout`: throughput ~2,5-3x pool, `max` flat 2-5 ms vs spike
+43-68 ms. Ini batas serial 1 disk (~50rb/s), bukan sihir — multi-instance /
+sustained di atas itu tetap Postgres.
+
+## 7. Mixed 75% read / 25% write: hybrid vs pool vs Postgres (`src/bin/axum_mixed_cmp.rs`)
+
+4000 req (3000 point SELECT + 1000 INSERT), 100 konkuren, seed 20k, satu file
+DB untuk tiap pola sqlite. Hybrid = read via pool=8, write via single-writer:
+
+| Pola | ALL req/s | READ p95/max | WRITE p95/max |
+|---|---|---|---|
+| sqlite hybrid (R pool=8, W single) | ~97-108rb | 1 ms / 2-3 ms | 1 ms / 2 ms |
+| sqlite pool-only (R+W pool=8) | ~39-44rb | 5-6 ms / 10-12 ms | 6-7 ms / 62-67 ms |
+| postgres pool=8 | ~29rb | 3-5 ms / 12 ms | 3-5 ms / 11-12 ms |
+
+Hybrid ~2,5x pool-only, ~3,5x Postgres di mixed load 1 node. Read tidak ikut
+melambat (WAL: reader tak diblokir 1 writer), jadi read tetap via pool adalah
+kombinasi yang benar. `WRITE max` 62-67 ms → 2 ms adalah efek penghapusan
+lock contention.
 
 ## Menjalankan
 
@@ -164,6 +200,8 @@ cargo run --release --bin pg_bench         # driver Postgres
 cargo run --release --bin axum_sim         # HTTP Axum mixed workload
 cargo run --release --bin axum_rw          # HTTP Axum read vs write
 cargo run --release --bin sqlite_tune      # adu PRAGMA
+cargo run --release --bin axum_write_cmp   # write: pool vs single-writer vs pg
+cargo run --release --bin axum_mixed_cmp   # mixed 75/25: hybrid vs pool vs pg
 ```
 
 ## Struktur
@@ -174,6 +212,8 @@ src/bin/pg_bench.rs  # benchmark driver Postgres: tokio-postgres vs sqlx vs dies
 src/bin/axum_sim.rs  # server Axum asli: 4 pola akses (naif/benar/ceroboh/pg) + loader
 src/bin/axum_rw.rs   # server Axum asli: read murni vs write murni (sqlite vs pg)
 src/bin/sqlite_tune.rs # adu 5 profil PRAGMA + efek batching
+src/bin/axum_write_cmp.rs # write murni: sqlite pool vs single-writer vs postgres
+src/bin/axum_mixed_cmp.rs # mixed 75/25: hybrid (R pool + W single) vs pool vs pg
 ```
 
 ## Caveat
