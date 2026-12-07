@@ -1,179 +1,173 @@
-# Benchmark Rust: SQLite vs Postgres
+# Rust Database Benchmark: SQLite vs Postgres
 
-Repo ini menjawab satu pertanyaan sederhana:
+One simple question:
 
-> Untuk aplikasi Rust, kapan pakai SQLite, kapan harus Postgres, dan library apa yang paling cepat?
+> For a Rust app, when is SQLite enough, when do you need Postgres, and which library is fastest?
 
-Semua angka **hasil ukur langsung**, bukan teori. Bukan klaim dokumentasi.
+Every number below is **measured**, not quoted from docs.
 
-**Mesin ukur:** Mac aarch64, SSD APFS, Rust release mode.
-- SQLite: `rusqlite 0.43`, `sqlx 0.9.1`, `diesel 2.4.1`
-- Postgres: `tokio-postgres 0.7`, `sqlx 0.9.1`, `diesel 2.4.1`, PostgreSQL 19 lokal
-
----
-
-## Cara baca angka di repo ini
-
-- **rps** = request per detik. Makin besar makin bagus.
-- **p50** = separuh request selesai dalam waktu ini. Gambaran kecepatan umum.
-- **p95** = 95% request selesai dalam waktu ini. Gambaran ekor lambat.
-- **max** = request paling lambat. Kalau ini melonjak, artinya ada antrean/lock.
-- **pool=8** = 8 koneksi database siap pakai, dipakai bergantian.
-- **WAL** = mode SQLite supaya yang baca tidak diblokir oleh yang nulis.
-- **single-writer** = hanya 1 thread yang boleh nulis ke SQLite, request lain antre lewat channel.
+**Test machine:** Mac aarch64, SSD APFS, Rust release mode.
+- SQLite via `rusqlite 0.43`, `sqlx 0.9.1`, `diesel 2.4.1`
+- Postgres via `tokio-postgres 0.7`, `sqlx 0.9.1`, `diesel 2.4.1`, local PostgreSQL 19
 
 ---
 
-## Kesimpulan 30 detik
+## How to read the numbers
 
-| Kalau aplikasimu... | Pakai ini |
+- **rps** = requests per second. Higher is better.
+- **p50** = median latency. What a typical request feels like.
+- **p95** = 95th percentile. What the slow tail looks like.
+- **max** = the single slowest request. Spikes here mean lock contention or queueing.
+- **pool=8** = 8 ready database connections shared across requests.
+- **WAL** = SQLite mode where readers don't block writers.
+- **single-writer** = one dedicated thread owns all writes. Handlers queue work through a channel instead of touching the DB.
+
+---
+
+## The 30-second version
+
+| If you are building... | Use this |
 |---|---|
-| Program kecil, CLI, desktop, embedded | `rusqlite` (paling cepat, paling ringan) |
-| Butuh type-safe query builder | `diesel` |
-| Butuh async + SQL mentah + gonta-ganti DB | `sqlx` |
-| Web read-heavy, 1 server saja | SQLite + WAL (sekitar 2x Postgres) |
-| Web write-heavy, 1 server saja | SQLite hybrid: baca via pool, tulis via 1 writer (sekitar 2,5-3x pool biasa) |
-| Write sangat berat, multi-server | Postgres |
-| Mau setting SQLite tercepat | Lihat [Resep SQLite](#resep-sqlite-anti-lockup) |
+| CLI, desktop, embedded | `rusqlite` (fastest, smallest) |
+| Type-safe query builder | `diesel` |
+| Async + raw SQL + multiple databases | `sqlx` |
+| Read-heavy web app, single server | SQLite + WAL (~2x Postgres) |
+| Write-heavy web app, single server | SQLite hybrid: reads via pool, writes via 1 writer (~2.5-3x a normal pool) |
+| Very heavy writes, multiple servers | Postgres |
+| Fastest SQLite settings | See [SQLite recipe](#sqlite-recipe-that-doesnt-lock-up) |
 
 ---
 
-## 1. Driver SQLite: siapa paling cepat?
+## 1. SQLite drivers: which library is fastest?
 
-Tujuan: bandingkan library dalam kondisi ideal (`:memory:`, 1 koneksi).
+Ideal conditions: `:memory:`, one connection.
 
-Tes: 10.000 insert + 1x baca semua + 2.000x baca satuan.
+Workload: 10,000 inserts + one full scan + 2,000 point lookups.
 
 ```sh
 cargo run --release --bin best-raw-sqlite
 ```
 
-| Library | Insert 10k | Baca semua | 2.000x baca | Jumlah dependency |
+| Library | Insert 10k | Full scan | 2,000 point reads | Dependencies |
 |---|---|---|---|---|
 | `rusqlite` | ~2-7 ms | ~1-2 ms | ~1-4 ms | ~14 |
 | `diesel` | ~7 ms | ~1 ms | ~1 ms | ~32 |
 | `sqlx` | ~53-70 ms | ~8-9 ms | ~47-48 ms | ~150 |
 
-Artinya: `sqlx` 10-25x lebih lambat untuk SQLite. Wajar — SQLite aslinya
-sync, jadi bungkus async cuma nambah overhead tanpa manfaat.
+Takeaway: `sqlx` is 10-25x slower on SQLite. Expected — SQLite has no native
+async API, so the async wrapper only adds overhead.
 
 ---
 
-## 2. Driver Postgres: siapa paling cepat?
+## 2. Postgres drivers: which library is fastest?
 
-Tujuan: bandingkan library untuk Postgres, 1 koneksi.
+Single connection, fair apple-to-apple comparison.
 
-Tes: 10.000 insert dalam 1 transaksi + baca semua + 2.000x baca satuan.
+Workload: 10,000 inserts in one transaction + full scan + 2,000 point lookups.
 
 ```sh
 cargo run --release --bin pg_bench
 ```
 
-| Library | Insert 10k | 2.000x baca |
+| Library | Insert 10k | 2,000 point reads |
 |---|---|---|
 | `tokio-postgres` | ~345 ms | ~158 ms |
 | `sqlx` | ~267 ms | ~149 ms |
 | `diesel` | ~309 ms | ~49 ms |
 
-Artinya:
-- `diesel` sekitar 3x tercepat untuk baca satuan.
-- Jangan benchmark Postgres lewat Docker di Mac — network VM bikin hasil
-  sekitar 2x lebih lambat dari Postgres lokal.
+Takeaway:
+- `diesel` is ~3x fastest on point reads.
+- Don't benchmark Postgres through Docker on a Mac — VM networking makes it
+  ~2x slower than local Postgres.
 
 ---
 
-## 3. Simulasi HTTP nyata: pola benar vs pola salah
+## 3. Real HTTP load: right way vs wrong way
 
-Tujuan: buktikan setting salah bisa bikin SQLite lambat, padahal solusinya mudah.
-
-Tes: 1.000 request, 100 barengan. Tiap request = 5x INSERT + 1x COUNT dalam 1 transaksi.
+Workload: 1,000 requests, 100 concurrent. Each request = 5x INSERT + 1x COUNT in one transaction.
 
 ```sh
 cargo run --release --bin axum_sim
 ```
 
-| Pola | Total waktu | p50 | p95 |
+| Pattern | Total | p50 | p95 |
 |---|---|---|---|
-| SQLite benar (pool=8 + WAL + `spawn_blocking`) | 45-147 ms | 1 ms | 5-26 ms |
-| SQLite naif (1 koneksi + `Mutex`, blocking di handler) | 240-280 ms | 20-25 ms | 33-34 ms |
-| Postgres benar (`sqlx` pool=8) | 341-414 ms | 29-37 ms | 55-63 ms |
-| SQLite ceroboh (pool=8 tapi tanpa WAL) | 466-471 ms | 20-22 ms | 22-27 ms |
+| SQLite done right (pool=8 + WAL + `spawn_blocking`) | 45-147 ms | 1 ms | 5-26 ms |
+| SQLite naive (1 connection + `Mutex`, blocking in handler) | 240-280 ms | 20-25 ms | 33-34 ms |
+| Postgres done right (`sqlx` pool=8) | 341-414 ms | 29-37 ms | 55-63 ms |
+| SQLite careless (pool=8 but no WAL) | 466-471 ms | 20-22 ms | 22-27 ms |
 
-Artinya: 3 kesalahan umum yang bikin lambat:
-1. Semua request dipaksa antre lewat 1 `Mutex`.
-2. Query blocking dijalankan langsung di handler async (worker Tokio ikut macet).
-3. Lupa nyalakan WAL.
+Three classic mistakes that kill performance:
+1. Funneling every request through one `Mutex`.
+2. Running blocking queries directly in an async handler (stalls the Tokio worker).
+3. Forgetting WAL mode.
 
 ---
 
-## 4. Read murni vs write murni
+## 4. Pure reads vs pure writes
 
-Tujuan: tahu batas masing-masing DB saat hanya baca atau hanya tulis.
-
-Tes: seed 20.000 baris, 100 barengan. Read = 3.000x SELECT by id.
-Write = 1.000x INSERT satuan.
+Workload: 20,000 seeded rows, 100 concurrent. Reads = 3,000 point SELECTs.
+Writes = 1,000 single INSERTs.
 
 ```sh
 cargo run --release --bin axum_rw
 ```
 
-| | SQLite (WAL + pool) | Postgres lokal |
+| | SQLite (WAL + pool) | Local Postgres |
 |---|---|---|
-| Read | ~65-68rb rps, p50 1 ms | ~30rb rps, p50 2 ms |
-| Write | ~16-24rb rps, p50 1-2 ms | ~25,6rb rps, p50 3 ms |
+| Reads | ~65-68k rps, p50 1 ms | ~30k rps, p50 2 ms |
+| Writes | ~16-24k rps, p50 1-2 ms | ~25.6k rps, p50 3 ms |
 
-Artinya:
-- **Read: SQLite menang sekitar 2x.** Tanpa TCP, dan pembaca tidak diblokir penulis dalam mode WAL.
-- **Write: di sini SQLite kalah.** Postgres ~25,6rb rps dan stabil,
-  SQLite pool cuma ~16-24rb rps dan goyang (42→64 ms). Penyebabnya satu:
-  SQLite hanya bisa 1 penulis dalam satu waktu, jadi pool isi 8 isinya
-  1 nulis + 7 antre berebut kunci.
+Takeaway:
+- **Reads: SQLite wins ~2x.** No TCP hop, and WAL readers aren't blocked by writers.
+- **Writes: this is where SQLite loses.** Postgres does ~25.6k rps and stays
+  flat, SQLite pool manages ~16-24k rps and wobbles (42→64 ms). Root cause:
+  SQLite allows exactly one writer at a time, so a pool of 8 is really
+  1 writer + 7 connections fighting over one lock.
 
-> Ini satu-satunya bagian di mana SQLite kalah telak.
-> Bagian 6 adalah jawabannya — dan hasilnya berbalik total.
+> This is the only section where SQLite loses badly.
+> Section 6 is the fix — and it flips the result completely.
 
 ---
 
-## 5. Setting SQLite mana yang paling ngaruh?
+## 5. Which SQLite setting matters most?
 
-Tujuan: urutkan PRAGMA dari yang paling ngaruh.
-
-Tes: 8 thread x 500 INSERT satuan ke file.
+Workload: 8 threads x 500 autocommit INSERTs to a file.
 
 ```sh
 cargo run --release --bin sqlite_tune
 ```
 
-| Setting | Hasil | Vs default |
+| Setting | Result | vs default |
 |---|---|---|
-| Default | ~875-1113 ms (~4rb tulis/detik) | 1x |
+| Default | ~875-1113 ms (~4k writes/sec) | 1x |
 | + WAL | ~175-534 ms | ~3-5x |
-| + WAL + `synchronous=NORMAL` | ~105-112 ms (~36-38rb/detik) | ~9x |
-| Full-tuned (WAL + NORMAL + cache 64MB + temp MEMORY + mmap 256MB) | ~72-103 ms (~39-56rb/detik) | ~12x |
-| Full-tuned + `synchronous=OFF` | ~105-128 ms (tidak lebih cepat!) | — |
+| + WAL + `synchronous=NORMAL` | ~105-112 ms (~36-38k/sec) | ~9x |
+| Full-tuned (WAL + NORMAL + 64MB cache + MEMORY temp + 256MB mmap) | ~72-103 ms (~39-56k/sec) | ~12x |
+| Full-tuned + `synchronous=OFF` | ~105-128 ms (no faster!) | — |
 
-Bonus: gabung 50 baris dalam 1 transaksi mempercepat **6,5x** (875 ms jadi
-135 ms) bahkan di setting default. Ini faktor terbesar, lebih besar dari
-semua PRAGMA digabung.
+Bonus finding: batching 50 rows per transaction is **6.5x** faster
+(875 ms down to 135 ms) even on default settings. Batching alone matters more
+than all PRAGMAs combined.
 
-Tapi ingat: PRAGMA secepat apa pun tidak bisa mengalahkan hukum serial —
-8 penulis tetap rebutan 1 kunci. Itu masalah arsitektur, bukan setting.
-Solusinya di Bagian 6.
+But no PRAGMA can beat the serial-writer law — 8 writers still fight over one
+lock. That's an architecture problem, not a settings problem. The fix is in
+Section 6.
 
 ---
 
-## Resep SQLite anti-lockup
+## SQLite recipe that doesn't lock up
 
-Copy-paste ini untuk setting awal yang aman dan cepat:
+Safe, fast starting point. Copy-paste:
 
 ```sql
-PRAGMA journal_mode = WAL;        -- pembaca tidak diblokir penulis
-PRAGMA synchronous = NORMAL;      -- aman di WAL, jauh lebih cepat
-PRAGMA busy_timeout = 5000;       -- antre maks 5 detik, jangan langsung error
-PRAGMA cache_size = -64000;       -- cache 64 MB
-PRAGMA temp_store = MEMORY;       -- sort/join sementara di RAM
-PRAGMA mmap_size = 268435456;     -- baca via mmap 256 MB
-PRAGMA foreign_keys = ON;         -- default SQLite OFF, nyalakan manual!
+PRAGMA journal_mode = WAL;        -- readers don't block writers
+PRAGMA synchronous = NORMAL;      -- safe under WAL, much faster
+PRAGMA busy_timeout = 5000;       -- wait up to 5s instead of erroring
+PRAGMA cache_size = -64000;       -- 64 MB cache
+PRAGMA temp_store = MEMORY;       -- temp sorts/joins in RAM
+PRAGMA mmap_size = 268435456;     -- reads via 256 MB mmap
+PRAGMA foreign_keys = ON;         -- SQLite defaults to OFF!
 ```
 
 ```rust
@@ -185,119 +179,112 @@ let manager = SqliteConnectionManager::file(path).with_init(|c| {
 });
 ```
 
-5 aturan simpel:
-1. **Transaksi pendek + batching.** 1 INSERT = 1 tulis ke disk. Ini faktor 6-10x.
-2. **Jangan pakai `locking_mode=EXCLUSIVE` bareng pool.** Terukur bikin 8 koneksi macet total.
-3. **`synchronous=OFF` tidak perlu.** Terukur tidak lebih cepat di SSD modern, tapi data bisa hilang saat mati lampu.
-4. **Write ramai pakai 1 writer** (lihat bagian 6-7). Terukur ~2,5-3x pool biasa.
-5. **Pool secukupnya, semua query blocking via `spawn_blocking`.** Bersihkan file `-wal` berkala dengan `wal_checkpoint(TRUNCATE)` kalau membengkak.
+Five simple rules:
+1. **Short transactions + batching.** One INSERT = one disk write. This alone is 6-10x.
+2. **Never combine `locking_mode=EXCLUSIVE` with a pool.** Measured: 8 connections deadlock against each other.
+3. **Skip `synchronous=OFF`.** Measured no faster than NORMAL on modern SSDs, but you can lose data on crash.
+4. **Heavy writes go through 1 writer** (Sections 6-7). Measured ~2.5-3x a pool.
+5. **Right-size the pool, run all blocking calls via `spawn_blocking`.** Run `wal_checkpoint(TRUNCATE)` periodically if the `-wal` file grows.
 
-Catatan: `rusqlite` diam-diam menyetel `busy_timeout=5000`. Jadi tanpa WAL
-kamu tidak akan lihat error `database is locked` — yang terlihat cuma
-latensi ambruk tiba-tiba.
+Note: `rusqlite` quietly sets `busy_timeout=5000` by default. So without WAL
+you won't see `database is locked` errors — you'll just see latency collapse.
 
 ---
 
-## 6. Jawabannya: 1 writer — kekalahan write murni dibalik total
+## 6. The fix: one writer flips the write benchmark
 
-Tujuan: balas kekalahan di Bagian 4. Kalau SQLite cuma bisa 1 penulis,
-jangan lawan dengan 8 penulis — jadikan 1 antrean rapi.
-
-Ingat skor sebelumnya (Bagian 4): SQLite pool ~16-24rb rps **kalah** dari
-Postgres ~25,6rb rps. Sekarang dengan pola yang sama persis, bedanya cuma
-cara nulisnya:
+Recap from Section 4: SQLite pool lost at ~16-24k rps against Postgres at
+~25.6k rps. Same workload, only the write path changes:
 
 ```
-sebelum (kalah):  handler -> pool isi 8 -> rebutan 1 kunci -> retry busy_timeout
-sesudah (menang): handler -> antrean (mpsc) -> 1 writer -> SQLite
-                  (handler tidak pegang DB langsung, tunggu balasan via oneshot)
+before (loses): handler -> pool of 8 -> fight over 1 lock -> busy_timeout retries
+after (wins):   handler -> queue (mpsc) -> 1 writer -> SQLite
+                (handlers never touch the DB, they await a oneshot reply)
 ```
 
-Kenapa ini outstanding? Pool 8 koneksi tidak pernah bisa jalan paralel
-untuk tulis — SQLite memang serial by design. 1 writer menghilangkan
-rebutan kunci sepenuhnya: FIFO serial, tanpa retry, plus `prepared statement`
-dipakai ulang. Bukan bikin disk lebih cepat, tapi bikin SQLite mentok di
-batas fisik disk tanpa kebocoran antrean.
+Why this is the standout result: a pool of 8 connections can never write in
+parallel — SQLite writers are serial by design. One writer removes lock
+contention entirely: clean FIFO, no retries, plus a reused prepared statement.
+It doesn't make the disk faster; it lets SQLite hit the disk's serial limit
+with zero queueing waste.
 
-Tes: 1.000 request, 100 barengan, 1 INSERT per request + ronde 5x INSERT per request.
+Workload: 1,000 requests, 100 concurrent, one INSERT per request, plus a round of 5x INSERTs per request.
 
 ```sh
 cargo run --release --bin axum_write_cmp
 ```
 
-| Pola | 1 INSERT/req | 5x INSERT/req |
+| Pattern | 1 INSERT/req | 5x INSERT/req |
 |---|---|---|
-| SQLite 1 writer | ~52-58rb rps, max 2-5 ms | ~34-55rb rps, max 2-15 ms |
-| SQLite pool=8 | ~14-21rb rps, max 43-68 ms | ~15-23rb rps, max 43-62 ms |
-| Postgres pool=8 | ~18-21rb rps, max 12-13 ms | ~9-11rb rps, max 11-13 ms |
+| SQLite single-writer | ~52-58k rps, max 2-5 ms | ~34-55k rps, max 2-15 ms |
+| SQLite pool=8 | ~14-21k rps, max 43-68 ms | ~15-23k rps, max 43-62 ms |
+| Postgres pool=8 | ~18-21k rps, max 12-13 ms | ~9-11k rps, max 11-13 ms |
 
-Artinya: comeback total. Dari **kalah** (16-24rb vs 25,6rb) jadi
-**menang telak sekitar 2,5-3x pool dan 2,5-5x Postgres** untuk tulis kecil
-di 1 mesin. Lonjakan `max` hilang (43-68 ms jadi 2-5 ms). Batasnya tetap
-kecepatan 1 disk (~50rb/detik). Lewat dari itu, atau multi-server,
-tetap Postgres.
+Total comeback: from **losing** (16-24k vs 25.6k) to **winning by ~2.5-3x over
+the pool and ~2.5-5x over Postgres** on small single-node writes. The latency
+spike disappears (43-68 ms down to 2-5 ms). The ceiling is still one disk
+(~50k/sec). Beyond that, or across servers, Postgres still wins.
 
 ---
 
-## 7. Bentuk final: hybrid untuk beban campuran (pola paling realistis)
+## 7. The final form: hybrid for mixed traffic
 
-Tujuan: gabungkan semua kemenangan — read menang di Bagian 4, write menang
-di Bagian 6 — dalam 1 pola web nyata: baca dan tulis jalan barengan.
+Combine both wins — reads from Section 4, writes from Section 6 — in one
+realistic web pattern: reads and writes running together.
 
-Pola hybrid = **baca via pool=8, tulis via 1 writer**, dalam 1 file DB yang sama.
-Bisa jalan bareng karena mode WAL: pembaca tidak diblokir penulis.
+Hybrid = **reads via pool=8, writes via 1 writer**, same DB file. This works
+because WAL readers aren't blocked by the single writer.
 
-Tes: 4.000 request campuran (3.000 baca + 1.000 tulis), 100 barengan, seed 20k.
+Workload: 4,000 mixed requests (3,000 reads + 1,000 writes), 100 concurrent, 20k seeded rows.
 
 ```sh
 cargo run --release --bin axum_mixed_cmp
 ```
 
-| Pola | Total | Baca p95/max | Tulis p95/max |
+| Pattern | Total | Read p95/max | Write p95/max |
 |---|---|---|---|
-| SQLite hybrid (baca pool, tulis 1 writer) | ~97-108rb rps | 1 ms / 2-3 ms | 1 ms / 2 ms |
-| SQLite pool semua | ~39-44rb rps | 5-6 ms / 10-12 ms | 6-7 ms / 62-67 ms |
-| Postgres pool=8 | ~29rb rps | 3-5 ms / 12 ms | 3-5 ms / 11-12 ms |
+| SQLite hybrid (pool reads, single writer) | ~97-108k rps | 1 ms / 2-3 ms | 1 ms / 2 ms |
+| SQLite all-pool | ~39-44k rps | 5-6 ms / 10-12 ms | 6-7 ms / 62-67 ms |
+| Postgres pool=8 | ~29k rps | 3-5 ms / 12 ms | 3-5 ms / 11-12 ms |
 
-Artinya: hybrid sekitar **2,5x pool biasa dan 3,5x Postgres** di 1 mesin.
-Tulis paling lambat turun dari 62-67 ms jadi 2 ms, baca ikut lebih cepat
-karena tidak kena imbas antrean tulis.
+Hybrid is **~2.5x a plain pool and ~3.5x Postgres** on one node. Worst-case
+write latency drops from 62-67 ms to 2 ms, and reads get faster too because
+they're no longer stuck behind write contention.
 
 ---
 
-## Cara menjalankan
+## Running it
 
 ```sh
-# Postgres lokal di 127.0.0.1:5432 (atau ubah PG_URL ke Docker):
+# Local Postgres on 127.0.0.1:5432 (or point PG_URL at Docker):
 # brew install postgresql@19 && brew services start postgresql@19
 
-cargo run --release --bin best-raw-sqlite  # 1. driver SQLite
-cargo run --release --bin pg_bench         # 2. driver Postgres
-cargo run --release --bin axum_sim         # 3. HTTP: pola benar vs salah
-cargo run --release --bin axum_rw          # 4. HTTP: read murni vs write murni
-cargo run --release --bin sqlite_tune      # 5. adu PRAGMA
-cargo run --release --bin axum_write_cmp   # 6. write: pool vs 1 writer vs pg
-cargo run --release --bin axum_mixed_cmp   # 7. campuran: hybrid vs pool vs pg
+cargo run --release --bin best-raw-sqlite  # 1. SQLite drivers
+cargo run --release --bin pg_bench         # 2. Postgres drivers
+cargo run --release --bin axum_sim         # 3. HTTP: right vs wrong patterns
+cargo run --release --bin axum_rw          # 4. HTTP: pure reads vs pure writes
+cargo run --release --bin sqlite_tune      # 5. PRAGMA shootout
+cargo run --release --bin axum_write_cmp   # 6. writes: pool vs 1 writer vs pg
+cargo run --release --bin axum_mixed_cmp   # 7. mixed: hybrid vs pool vs pg
 ```
 
-## Isi repo
+## Repo layout
 
 ```
-src/main.rs               # 1. driver SQLite: rusqlite vs sqlx vs diesel
-src/bin/pg_bench.rs       # 2. driver Postgres: tokio-postgres vs sqlx vs diesel
-src/bin/axum_sim.rs       # 3. HTTP: 4 pola akses + load tester
-src/bin/axum_rw.rs        # 4. HTTP: read murni vs write murni
-src/bin/sqlite_tune.rs    # 5. adu 5 profil PRAGMA + efek batching
-src/bin/axum_write_cmp.rs # 6. write: pool vs 1 writer vs postgres
-src/bin/axum_mixed_cmp.rs # 7. campuran: hybrid vs pool vs postgres
+src/main.rs               # 1. SQLite drivers: rusqlite vs sqlx vs diesel
+src/bin/pg_bench.rs       # 2. Postgres drivers: tokio-postgres vs sqlx vs diesel
+src/bin/axum_sim.rs       # 3. HTTP: 4 access patterns + load tester
+src/bin/axum_rw.rs        # 4. HTTP: pure reads vs pure writes
+src/bin/sqlite_tune.rs    # 5. 5 PRAGMA profiles + batching effect
+src/bin/axum_write_cmp.rs # 6. writes: pool vs single-writer vs postgres
+src/bin/axum_mixed_cmp.rs # 7. mixed: hybrid vs pool vs postgres
 ```
 
-## Batasan
+## Limitations
 
-- Angka diukur di 1 mesin (Mac aarch64, SSD APFS). Perbandingan antar
-  pola bisa dipakai umum, angka mentahnya jangan dianggap pasti sama di
-  mesin lain.
-- Bench Postgres 1 koneksi hanya untuk adil apel-ke-apel. Aplikasi nyata
-  pakai pool + konkurensi.
-- `sqlx` butuh DB saat compile hanya untuk macro `query!`. Bench ini pakai
-  API runtime supaya adil.
+- Measured on one machine (Mac aarch64, SSD APFS). Ratios between patterns
+  transfer; absolute numbers won't.
+- The single-connection Postgres bench is only for fairness. Real apps use a
+  pool with concurrency (where async shines).
+- `sqlx` needs a DB at compile time only for the `query!` macro. This bench
+  uses the runtime API to keep it fair.
